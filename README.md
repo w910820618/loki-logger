@@ -189,7 +189,78 @@ type Config struct {
 
 ---
 
-## 六、相关文件索引
+## 六、子包：`lokitee` —— 非侵入式 stdout 拦截
+
+适用场景：项目已有自己的 zap/zerolog/slog 日志器（例如 `zap-otel-logger`），**不想改动它**，只想把它的 stdout 输出**额外**打到 Loki 一份。
+
+### 工作原理
+
+```
+your zap.Logger ──写──→ os.Stdout (= pipe)
+                            │
+                ┌───────────┴───────────┐
+                ▼                       ▼
+          原始 stdout              Loki HTTP push
+        (容器日志保留)          (复用现有日志库零修改)
+```
+
+`StdoutTee()` 用 `os.Pipe()` 替换 `os.Stdout`，后台 goroutine 同时把每行写回原始 stdout（保证容器日志可见）并按行推送到 Loki。
+
+### 集成步骤（3 行改动）
+
+```go
+package main
+
+import (
+    "github.com/w910820618/loki-logger/lokitee"
+    // ... 你现有的日志库 ...
+)
+
+func main() {
+    // 必须在初始化日志库 *之前* 调用
+    cleanup, err := lokitee.StdoutTee(lokitee.ConfigFromEnv())
+    if err == nil {
+        defer cleanup()
+    }
+
+    // 你原有的日志库初始化代码完全不动
+    logger.Init(...)
+    defer logger.Shutdown()
+}
+```
+
+**关键约束**：`StdoutTee` 必须在任何持有 `os.Stdout` 引用的日志库初始化**之前**调用。否则日志库捕获的是原始 `*os.File`，pipe 拦截不到。
+
+### lokitee 环境变量
+
+| env | 默认 | 说明 |
+|---|---|---|
+| `LOKI_URL` | (空 = noop) | Loki push 端点。空字符串时 lokitee 不替换 stdout，业务零影响 |
+| `LOKI_APP_NAME` | (空 = 用 SERVICE_NAME) | Loki 标签 `service` |
+| `LOKI_ENV` | (空 = 用 APP_ENV，再 fallback 到 dev) | Loki 标签 `environment` |
+| `LOKI_BATCH_SIZE` | 100 | 批量大小 |
+| `LOKI_BATCH_WAIT` | 1s | 批量超时 |
+| `LOKI_BUFFER_SIZE` | 8192 | 内部 channel 容量，满则丢日志 |
+
+### 标签策略
+
+lokitee 只发 3 个 Loki 标签：`service`、`environment`、`level`。
+- `level` 自动从 JSON 日志的 `level` 字段提取（`error` / `warn` / `info` / `debug`）
+- 非 JSON 行按 `info` 处理
+- 其他所有结构化字段（`trace_id`、`request_id`、`user_id`、`caller` 等）保留在日志正文中，用 LogQL `| json` 过滤
+
+### 与 lokitee 集成的常见错误
+
+| 错误 | 后果 | 正确做法 |
+|---|---|---|
+| 在 `logger.Init()` 之后调用 `StdoutTee()` | 日志库已捕获原始 stdout，pipe 拦截不到 | 必须在所有日志库初始化前调用 |
+| 忘记 `defer cleanup()` | 进程退出时缓冲区里的日志丢失，os.Stdout 可能未还原 | 始终 `defer cleanup()` |
+| 设了 `LokiURL` 但没设 `AppName` 也没设 `SERVICE_NAME` | `StdoutTee` 返回 error | 至少设置其中一个 |
+| 在 lokitee 之前已经有 `os.Stdout = ...` 重定向 | lokitee 拿到的"原始 stdout"是已被替换过的 | lokitee 应当是 main 中第一个动 stdout 的代码 |
+
+---
+
+## 七、相关文件索引
 
 | 文件 | 作用 |
 |---|---|
@@ -200,5 +271,7 @@ type Config struct {
 | `loki_batch.go` | 批量缓冲逻辑 |
 | `label.go` | 标签策略 + 高基数黑名单 |
 | `ginlog/middleware.go` | Gin HTTP 请求日志中间件（独立 sub-module） |
+| `lokitee/lokitee.go` | stdout pipe 拦截器，把任意 stdout 日志旁路到 Loki |
+| `lokitee/client.go` | lokitee 内部的极简 Loki HTTP push client（独立于主包，纯 stdlib） |
 | `docker-compose.yaml` | 本地 Loki + Grafana 环境 |
 | `CLAUDE.md` | 库内部开发指南（修改本库时阅读） |
