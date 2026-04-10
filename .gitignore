@@ -1,0 +1,5 @@
+.omc/
+*.exe
+*.test
+*.out
+vendor/
